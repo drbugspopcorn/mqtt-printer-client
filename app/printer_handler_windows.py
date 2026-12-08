@@ -21,6 +21,7 @@ from datetime import timezone
 
 from decouple import config
 
+import printer_offers
 from test_page import test_pdf, test_zpl
 
 try:
@@ -477,14 +478,17 @@ class PrinterHandler():
 
     def enumerate_printers(self):
         ports = self._ports()
+        offers = printer_offers.load()
         return [name for name, p in self._printers().items()
-                if connection_type(p['pPortName'], p.get('Attributes', 0), ports) in self.connections]
+                if printer_offers.is_offered(name, connection_type(p['pPortName'], p.get('Attributes', 0), ports),
+                                             self.connections, offers)]
 
     # --- fleet management ---
 
     def printer_details(self):
         ports = self._ports()
         settings = self._load_settings()
+        offers = printer_offers.load()
         try:
             default = win32print.GetDefaultPrinter()
         except Exception:
@@ -504,7 +508,8 @@ class PrinterHandler():
                 'shared': bool(attributes & ATTRIBUTE_SHARED),
                 'device_uri': f"port:{p['pPortName']}",
                 'connection': connection,
-                'offered': connection in self.connections,
+                'offered': printer_offers.is_offered(name, connection, self.connections, offers),
+                'offer_override': offers.get(name),
                 'make_model': p.get('pDriverName'),
                 'info': p.get('pComment'),
                 'location': p.get('pLocation'),
@@ -661,6 +666,7 @@ class PrinterHandler():
     def remove_printer(self, printer):
         self._require_printer(printer)
         powershell(f"Remove-Printer -Name {ps_quote(printer)}")
+        printer_offers.remove(printer)
         with self.settings_lock:
             settings = self._load_settings()
             if settings.pop(printer, None) is not None:
@@ -671,6 +677,7 @@ class PrinterHandler():
         if new_name in self._printers():
             raise ValueError(f"There's already a printer called {new_name!r}")
         powershell(f"Rename-Printer -Name {ps_quote(printer)} -NewName {ps_quote(new_name)}")
+        printer_offers.rename(printer, new_name)
         with self.settings_lock:
             settings = self._load_settings()
             if printer in settings:

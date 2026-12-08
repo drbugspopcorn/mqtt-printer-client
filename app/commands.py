@@ -13,6 +13,7 @@ import shutil
 import subprocess
 
 import log_buffer
+import printer_offers
 import updater
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ class CommandHandler():
                 lambda args: self.printers.disable_printer(args['printer'], args.get('reason', ''))),
             'printers.set_default': self._changes_printers(lambda args: self.printers.set_default(args['printer'])),
             'printers.set_options': lambda args: self.printers.set_options(args['printer'], args['options']),
+            'printers.offer': self.offer_printer,
             'printers.test': self._changes_printers(lambda args: {'job_id': self.printers.test_print(args['printer'])}),
             'jobs.list': lambda args: self.printers.list_jobs(args.get('which', 'not-completed'), args.get('printer'),
                                                               int(args.get('limit', 50))),
@@ -95,10 +97,21 @@ class CommandHandler():
             shared=args.get('shared', False),
             make_default=args.get('make_default', False),
         )
+        if args.get('offer', True):
+            printer_offers.set_offered(args['name'], True)
         self.app.request_status()
         # browsers holding printer lists from 'enumerate' need to hear about the new one
         self.app.announce_printers()
         return {'name': args['name']}
+
+    def offer_printer(self, args):
+        ''' {"printer", "offered": true/false, or null to follow PRINTER_CONNECTIONS again} '''
+        if args['printer'] not in {p['name'] for p in self.printers.printer_details()}:
+            raise ValueError(f"No printer called {args['printer']!r}")
+        printer_offers.set_offered(args['printer'], args.get('offered'))
+        self.app.request_status()
+        self.app.announce_printers()
+        return {'printer': args['printer'], 'offered': args.get('offered')}
 
     def rename_printer(self, args):
         if not PRINTER_NAME_RE.match(args['new_name']):

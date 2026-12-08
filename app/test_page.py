@@ -10,8 +10,8 @@ def _pdf_escape(text):
     return text.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
 
 
-def test_pdf(printer, width_pt=297.6, height_pt=419.5):
-    ''' A6 by default (the size most of our documents are) - fit-to-page scales it up on bigger paper '''
+def test_pdf(printer, width_pt=419.5, height_pt=595.3):
+    ''' A5 by default (the size our documents are) - fit-to-page scales it to other paper '''
     lines = [
         (22, 'Printer test page'),
         (12, f'Printer: {printer}'),

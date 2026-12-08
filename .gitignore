@@ -59,3 +59,4 @@ app/.last_rollback.json
 app/printer_settings.json
 tools/
 logs/
+app/printer_offers.json

@@ -1,9 +1,14 @@
 import json
 import os
+import re
+import tempfile
 import threading
 from urllib.parse import unquote, urlsplit
 
 import cups
+
+import printer_offers
+from test_page import test_pdf, test_zpl
 
 # https://www.cups.org/doc/spec-ipp.html printer-type enum
 CUPS_PRINTER_REMOTE = 0b10
@@ -15,6 +20,7 @@ LOCAL_HOSTS = ('localhost', '127.0.0.1', '::1')
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'printer_settings.json')
 # options that choose the paper - a printer's saved media replaces the A5 default rather than fighting it
 PAPER_OPTIONS = ('media', 'PageSize', 'InputSlot')
+LABEL_PRINTER = re.compile(r'zebra|zpl|zdesigner|\btsc\b|label', re.I)
 
 
 def connection_type(device_uri):
@@ -104,8 +110,9 @@ class PrinterHandler():
         return {k: v for k, v in conn.getPrinters().items() if not v['printer-type'] & CUPS_PRINTER_REMOTE}
 
     def enumerate_printers(self):
+        offers = printer_offers.load()
         return [name for name, p in self._local_printers(self._conn()).items()
-                if connection_type(p.get('device-uri')) in self.connections]
+                if printer_offers.is_offered(name, connection_type(p.get('device-uri')), self.connections, offers)]
 
     def _require_printer(self, conn, name):
         if name not in self._local_printers(conn):
@@ -118,6 +125,7 @@ class PrinterHandler():
         printers = self._local_printers(conn)
         default = conn.getDefault()
         settings = self._load_settings()
+        offers = printer_offers.load()
         queued = {}
         for job in self._jobs(conn, 'not-completed'):
             queued[job['printer']] = queued.get(job['printer'], 0) + 1
@@ -130,7 +138,8 @@ class PrinterHandler():
             'shared': p.get('printer-is-shared', False),
             'device_uri': p.get('device-uri'),
             'connection': connection_type(p.get('device-uri')),
-            'offered': connection_type(p.get('device-uri')) in self.connections,
+            'offered': printer_offers.is_offered(name, connection_type(p.get('device-uri')), self.connections, offers),
+            'offer_override': offers.get(name),
             'make_model': p.get('printer-make-and-model'),
             'info': p.get('printer-info'),
             'location': p.get('printer-location'),
@@ -184,9 +193,31 @@ class PrinterHandler():
         conn.disablePrinter(printer, reason=reason)
 
     def test_print(self, printer):
+        '''
+            Queues with a driver get CUPS' own test page.  Raw queues have nothing to render it, so the printer gets
+            the banner template as text ("#PDF-BANNER  Template default-testpage.pdf") - send them our own page
+            instead: ZPL for label printers, otherwise a PDF through the normal print path so the saved tray applies.
+        '''
         conn = self._conn()
         self._require_printer(conn, printer)
+        p = conn.getPrinters()[printer]
+        try:
+            os.remove(conn.getPPD(printer))
+        except cups.IPPError:
+            described = ' '.join(str(p.get(k) or '') for k in ('printer-info', 'device-uri', 'printer-location'))
+            if LABEL_PRINTER.search(f"{printer} {described}"):
+                return self._print_bytes(printer, test_zpl(printer), '.zpl', raw=True)
+            return self._print_bytes(printer, test_pdf(printer), '.pdf', raw=False)
         return conn.printTestPage(printer)
+
+    def _print_bytes(self, printer, data, suffix, raw):
+        fd, path = tempfile.mkstemp(prefix='printer_test_', suffix=suffix)
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(data)
+            return self.print(printer, path, raw=raw)
+        finally:
+            os.remove(path)
 
     def list_devices(self, timeout=10):
         devices = self._conn().getDevices(timeout=timeout)
@@ -239,6 +270,7 @@ class PrinterHandler():
         conn = self._conn()
         self._require_printer(conn, printer)
         conn.deletePrinter(printer)
+        printer_offers.remove(printer)
         with self.settings_lock:
             settings = self._load_settings()
             if settings.pop(printer, None) is not None:
@@ -274,6 +306,7 @@ class PrinterHandler():
         if conn.getDefault() == printer:
             conn.setDefault(new_name)
         conn.deletePrinter(printer)
+        printer_offers.rename(printer, new_name)
         with self.settings_lock:
             settings = self._load_settings()
             if printer in settings:
