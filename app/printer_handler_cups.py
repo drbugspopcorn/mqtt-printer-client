@@ -1,4 +1,6 @@
+import json
 import os
+import threading
 from urllib.parse import unquote, urlsplit
 
 import cups
@@ -10,6 +12,9 @@ JOB_STATES = {3: 'pending', 4: 'held', 5: 'processing', 6: 'stopped', 7: 'cancel
 
 DIRECT_SCHEMES = ('usb', 'parallel', 'serial')
 LOCAL_HOSTS = ('localhost', '127.0.0.1', '::1')
+SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'printer_settings.json')
+# options that choose the paper - a printer's saved media replaces the A5 default rather than fighting it
+PAPER_OPTIONS = ('media', 'PageSize', 'InputSlot')
 
 
 def connection_type(device_uri):
@@ -38,8 +43,8 @@ def connection_type(device_uri):
 DEFAULT_PDF_OPTIONS = {
     "fit-to-page": "true",
     "print-color-mode": "color",
-    "media": "A6",  # Explicitly set size, don't auto-detect
-    "PageSize": "A6",
+    "media": "A5",  # Explicitly set size, don't auto-detect
+    "PageSize": "A5",
 }
 
 
@@ -52,14 +57,46 @@ class PrinterHandler():
     def __init__(self, connections=('usb',)):
         # which printers get offered to the OMS by enumerate - see PRINTER_CONNECTIONS in example.env
         self.connections = set(connections)
+        self.settings_lock = threading.Lock()
 
     def _conn(self):
         return cups.Connection()
 
-    def print(self, printer, filename, raw=False, options=None):
-        opts = {"RAW": "TRUE"} if raw else dict(DEFAULT_PDF_OPTIONS)
+    def _load_settings(self):
+        try:
+            with open(SETTINGS_FILE) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _save_settings(self, settings):
+        tmp = SETTINGS_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(settings, f, indent=2)
+        os.replace(tmp, SETTINGS_FILE)
+
+    def pdf_options(self, printer, options=None):
+        '''
+            What a PDF job is sent with: the A5 defaults, then the printer's saved options from the fleet page (e.g.
+            media=tray-2 for an office printer), then anything the job itself asks for.
+        '''
+        opts = dict(DEFAULT_PDF_OPTIONS)
+        saved = self._load_settings().get(printer, {})
+        if any(k in saved for k in PAPER_OPTIONS):
+            for k in PAPER_OPTIONS:
+                opts.pop(k, None)
+        opts.update(saved)
         if options:
             opts.update({str(k): str(v) for k, v in options.items()})
+        return opts
+
+    def print(self, printer, filename, raw=False, options=None):
+        if raw:
+            opts = {"RAW": "TRUE"}
+            if options:
+                opts.update({str(k): str(v) for k, v in options.items()})
+        else:
+            opts = self.pdf_options(printer, options)
         return self._conn().printFile(printer, filename, "AUTO", opts)
 
     def _local_printers(self, conn):
@@ -80,6 +117,7 @@ class PrinterHandler():
         conn = self._conn()
         printers = self._local_printers(conn)
         default = conn.getDefault()
+        settings = self._load_settings()
         queued = {}
         for job in self._jobs(conn, 'not-completed'):
             queued[job['printer']] = queued.get(job['printer'], 0) + 1
@@ -98,6 +136,7 @@ class PrinterHandler():
             'location': p.get('printer-location'),
             'default': name == default,
             'queued_jobs': queued.get(name, 0),
+            'options': settings.get(name, {}),
         } for name, p in sorted(printers.items())]
 
     def _jobs(self, conn, which='not-completed', printer=None):
@@ -178,12 +217,21 @@ class PrinterHandler():
         kwargs = {'device': uri, 'info': info or name, 'location': location}
         if driver and driver != 'raw':
             kwargs['ppdname'] = driver
-        conn.addPrinter(name, **kwargs)
+        try:
+            conn.addPrinter(name, **kwargs)
+        except cups.IPPError as e:
+            if driver != 'everywhere':
+                raise
+            # CUPS builds the driverless PPD by asking the printer, which needs IPP 2.0.  Older office printers
+            # (e.g. Fuji Xerox ApeosPort-V) only speak IPP 1.1 and fail here with "Internal Server Error".
+            raise RuntimeError(f"Driverless setup failed ({e.args[-1] if e.args else e}). The printer may be too old "
+                               "for IPP Everywhere (needs IPP 2.0): add it as Raw if it prints PDFs itself (most "
+                               "office printers do), or pick a specific driver.") from e
         conn.setPrinterShared(name, bool(shared))
         conn.enablePrinter(name)
         conn.acceptJobs(name)
-        for option, value in (options or {}).items():
-            conn.addPrinterOptionDefault(name, option, str(value))
+        if options:
+            self.set_options(name, options)
         if make_default:
             conn.setDefault(name)
 
@@ -191,6 +239,10 @@ class PrinterHandler():
         conn = self._conn()
         self._require_printer(conn, printer)
         conn.deletePrinter(printer)
+        with self.settings_lock:
+            settings = self._load_settings()
+            if settings.pop(printer, None) is not None:
+                self._save_settings(settings)
 
     def rename_printer(self, printer, new_name):
         '''
@@ -222,6 +274,11 @@ class PrinterHandler():
         if conn.getDefault() == printer:
             conn.setDefault(new_name)
         conn.deletePrinter(printer)
+        with self.settings_lock:
+            settings = self._load_settings()
+            if printer in settings:
+                settings[new_name] = settings.pop(printer)
+                self._save_settings(settings)
 
     def set_default(self, printer):
         conn = self._conn()
@@ -229,10 +286,26 @@ class PrinterHandler():
         conn.setDefault(printer)
 
     def set_options(self, printer, options):
+        '''
+            PDF options for this printer, stored locally and sent with every PDF job (see pdf_options) - CUPS queue
+            defaults alone don't work because jobs carry the A5 defaults, which override them.  An empty value
+            clears an option.  e.g. {"media": "tray-2"} or {"media": "A5"}
+        '''
         conn = self._conn()
         self._require_printer(conn, printer)
-        for option, value in options.items():
-            conn.addPrinterOptionDefault(printer, option, str(value))
+        with self.settings_lock:
+            settings = self._load_settings()
+            current = settings.get(printer, {})
+            for option, value in options.items():
+                if value in (None, ''):
+                    current.pop(option, None)
+                else:
+                    current[option] = str(value)
+            if current:
+                settings[printer] = current
+            else:
+                settings.pop(printer, None)
+            self._save_settings(settings)
 
 
 if __name__ == '__main__':
