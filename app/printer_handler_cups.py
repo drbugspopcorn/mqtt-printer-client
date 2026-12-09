@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import threading
 from urllib.parse import unquote, urlsplit
@@ -41,7 +43,9 @@ def connection_type(device_uri):
         return 'usb' if parts.path.startswith('/usb/') else 'network'
     if scheme in ('ipp', 'ipps', 'http', 'https') and (parts.hostname or '') in LOCAL_HOSTS:
         return 'usb'
-    if scheme == 'dnssd' and '(USB)' in unquote(device_uri):
+    # ipp-usb announces USB printers by name: dnssd://Brother%20HL-L2400DW%20(USB)._ipp._tcp.local/... or the
+    # same name as an ipp:// host
+    if scheme in ('dnssd', 'ipp', 'ipps') and '(USB)' in unquote(device_uri):
         return 'usb'
     return 'network'
 
@@ -245,19 +249,13 @@ class PrinterHandler():
             driver: 'everywhere' (driverless IPP), 'raw' (ZPL/label printers fed raw data), or a ppd name from list_drivers
         '''
         conn = self._conn()
-        kwargs = {'device': uri, 'info': info or name, 'location': location}
-        if driver and driver != 'raw':
-            kwargs['ppdname'] = driver
-        try:
+        if driver == 'everywhere':
+            self._add_driverless(name, uri, info or name, location)
+        else:
+            kwargs = {'device': uri, 'info': info or name, 'location': location}
+            if driver and driver != 'raw':
+                kwargs['ppdname'] = driver
             conn.addPrinter(name, **kwargs)
-        except cups.IPPError as e:
-            if driver != 'everywhere':
-                raise
-            # CUPS builds the driverless PPD by asking the printer, which needs IPP 2.0.  Older office printers
-            # (e.g. Fuji Xerox ApeosPort-V) only speak IPP 1.1 and fail here with "Internal Server Error".
-            raise RuntimeError(f"Driverless setup failed ({e.args[-1] if e.args else e}). The printer may be too old "
-                               "for IPP Everywhere (needs IPP 2.0): add it as Raw if it prints PDFs itself (most "
-                               "office printers do), or pick a specific driver.") from e
         conn.setPrinterShared(name, bool(shared))
         conn.enablePrinter(name)
         conn.acceptJobs(name)
@@ -265,6 +263,28 @@ class PrinterHandler():
             self.set_options(name, options)
         if make_default:
             conn.setDefault(name)
+
+    def _add_driverless(self, name, uri, info, location):
+        '''
+            'everywhere' is something lpadmin does itself - it asks the printer for its capabilities and writes the
+            PPD before talking to cupsd.  Sent to cupsd as a ppd-name it's just an unknown driver file, which comes
+            back as "server-error-internal-error", so this has to go through lpadmin.
+        '''
+        if uri.startswith('driverless:'):       # cups-filters' driverless backend lists ipp URIs behind this prefix
+            uri = uri[len('driverless:'):]
+        lpadmin = shutil.which('lpadmin') or '/usr/sbin/lpadmin'     # sbin isn't always on PATH
+        cmd = [lpadmin, '-p', name, '-v', uri, '-m', 'everywhere', '-D', info]
+        if location:
+            cmd += ['-L', location]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"Driverless setup timed out asking {uri} for its capabilities - is it on?")
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip() or f"lpadmin exited {result.returncode}"
+            raise RuntimeError(f"Driverless setup failed: {detail}. Printers that only speak IPP 1.1 (e.g. Fuji "
+                               "Xerox ApeosPort-V) can't be set up driverless: add them as Raw if they print PDFs "
+                               "themselves, or pick a specific driver.")
 
     def remove_printer(self, printer):
         conn = self._conn()
