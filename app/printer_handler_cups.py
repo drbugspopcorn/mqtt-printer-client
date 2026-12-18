@@ -23,6 +23,14 @@ SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'printe
 # options that choose the paper - a printer's saved media replaces the A5 default rather than fighting it
 PAPER_OPTIONS = ('media', 'PageSize', 'InputSlot')
 LABEL_PRINTER = re.compile(r'zebra|zpl|zdesigner|\btsc\b|label', re.I)
+# a label size from the fleet page, e.g. 100x174mm - CUPS wants it as Custom.100x174mm
+CUSTOM_SIZE = re.compile(r'^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)mm$', re.I)
+
+
+def cups_media(media):
+    ''' '100x174mm' -> 'Custom.100x174mm'; anything else (A6, tray-2, Custom.4x6in) is passed through '''
+    match = CUSTOM_SIZE.match((media or '').strip())
+    return f"Custom.{match[1]}x{match[2]}mm" if match else media
 
 
 def connection_type(device_uri):
@@ -98,6 +106,8 @@ class PrinterHandler():
         opts.update(saved)
         if options:
             opts.update({str(k): str(v) for k, v in options.items()})
+        if opts.get('media'):
+            opts['media'] = cups_media(opts['media'])
         return opts
 
     def print(self, printer, filename, raw=False, options=None):
@@ -342,7 +352,7 @@ class PrinterHandler():
         '''
             PDF options for this printer, stored locally and sent with every PDF job (see pdf_options) - CUPS queue
             defaults alone don't work because jobs carry the A5 defaults, which override them.  An empty value
-            clears an option.  e.g. {"media": "tray-2"} or {"media": "A5"}
+            clears an option.  e.g. {"media": "tray-2"}, {"media": "A5"} or a label size {"media": "100x174mm"}
         '''
         conn = self._conn()
         self._require_printer(conn, printer)
